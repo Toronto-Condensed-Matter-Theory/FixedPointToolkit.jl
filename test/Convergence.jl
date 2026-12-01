@@ -1,0 +1,105 @@
+##  Real-split Anderson, saddle escape, Jacobian, residual history and atomic checkpoints.
+
+##  An R-linear complex map: F depends on x and conj(x), as a mean-field map does.
+function problem_rlinear(; N::Int = 20, seed::Int = 3)
+    rng     = MersenneTwister(seed)
+    A       = 0.4 .* randn(rng, ComplexF64, N, N) ./ sqrt(N)
+    B       = 0.4 .* randn(rng, ComplexF64, N, N) ./ sqrt(N)
+    b       = randn(rng, ComplexF64, N)
+    F(x)    = A * x .+ B * conj.(x) .+ b
+    return (F = F, x0 = zeros(ComplexF64, N))
+end
+
+@testset "real_split = Anderson on [Re x; Im x]" begin
+    p       = problem_rlinear()
+    n       = length(p.x0)
+    re(z)   = vcat(real(z), imag(z))
+    cx(r)   = complex.(r[1:n], r[n+1:end])
+    Fr(r)   = re(p.F(cx(r)))
+    kw      = Dict{Symbol, Any}(:alpha => 0.3, :m => 6, :restart => 10.0)
+    x, y    = p.x0, p.F(p.x0)
+    xr, yr  = re(p.x0), Fr(re(p.x0))
+    kc      = merge(kw, Dict{Symbol, Any}(:real_split => true))
+    kr      = copy(kw)
+    for _ in 1:15
+        oc  = AndersonMixing(x, y, p.F; kc...)
+        orr = AndersonMixing(xr, yr, Fr; kr...)
+        @test re(oc["VInNext"]) ≈ orr["VInNext"] rtol = 1e-10
+        @test oc["Delta"] ≈ maximum(abs, cx(orr["VOutNext"]) .- cx(orr["VInNext"])) rtol = 1e-8
+        x, y, kc    = oc["VInNext"], oc["VOutNext"], oc["kwargs"]
+        xr, yr, kr  = orr["VInNext"], orr["VOutNext"], orr["kwargs"]
+    end
+    @test kc[:real_split] === true
+end
+
+@testset "real_split converges an R-linear map" begin
+    p   = problem_rlinear()
+    sc  = SelfCons(p.F, AndersonMixing, p.x0; Update_kwargs = Dict{Symbol, Any}(:alpha => 0.3, :m => 8, :restart => 10.0, :real_split => true))
+    st  = with_logger(NullLogger()) do
+        FixedPoint!(sc; tol = 1e-10, max_iter = 200)
+    end
+    @test st.converged
+    @test st.escapes == 0
+    @test maximum(abs, p.F(sc.VIns[end]) .- sc.VIns[end]) < 1e-9
+end
+
+@testset "default FixedPoint! is unchanged and reports its status" begin
+    p   = problem_mixed_spectrum()
+    for (mname, (Update, kwargs)) in mixing_methods()
+        sc, n   = run_problem(p, Update, kwargs; tol = 1e-8, max_iter = 2000)
+        sc2     = SelfCons(p.F, Update, p.x0; F_args = p.F_args, F_kwargs = copy(p.F_kwargs), Update_kwargs = copy(kwargs))
+        st      = with_logger(NullLogger()) do
+            FixedPoint!(sc2; tol = 1e-8, max_iter = 2000)
+        end
+        @test sc2.VIns[end] == sc.VIns[end]
+        @test st.iterations == length(sc2.VOuts) - 1
+        @test st.residual == Residuals(sc2)[end]
+        @test length(Residuals(sc2)) == length(sc2.VOuts)
+    end
+end
+
+##  A saddle at x1 = 0 (eigenvalue 1.4) and minima at x1 = ±1 (eigenvalue 0.2), with a 1e-12 noise floor in F:
+##  Anderson finds the saddle and sits there below the floor; the escape leaves it for a minimum.
+@testset "saddle escape" begin
+    rng     = MersenneTwister(4)
+    F(x)    = [x[1] + 0.4 * x[1] * (1 - x[1]^2), 0.5 * x[2]] .+ 1e-12 .* randn(rng, 2)
+    kw      = Dict{Symbol, Any}(:alpha => 0.3, :m => 4, :restart => 10.0)
+    run(; opts...) = with_logger(NullLogger()) do
+        sc  = SelfCons(F, AndersonMixing, [1e-9, 0.3]; Update_kwargs = copy(kw))
+        st  = FixedPoint!(sc; tol = 1e-14, max_iter = 1500, opts...)
+        sc, st
+    end
+    sc0, st0    = run()
+    @test abs(sc0.VIns[end][1]) < 1e-6
+    @test st0.escapes == 0
+    sc1, st1    = run(stall_window = 100, escape_iters = 300)
+    @test abs(abs(sc1.VIns[end][1]) - 1) < 1e-6
+    @test st1.escapes >= 1
+    @test st1.iterations == 1500
+end
+
+@testset "Jacobian" begin
+    p   = problem_rlinear(; N = 6)
+    ##  the map is affine, so column j is F(e_j) - F(0) for Re x_j and F(i e_j) - F(0) for Im x_j, as [Re; Im]
+    re(z)   = vcat(real(z), imag(z))
+    E, F0   = Matrix{ComplexF64}(I, 6, 6), p.F(zeros(ComplexF64, 6))
+    exact   = hcat([re(p.F(E[:, j]) .- F0) for j in 1:6]..., [re(p.F(im .* E[:, j]) .- F0) for j in 1:6]...)
+    @test Jacobian(p.F, p.x0 .+ 0.1) ≈ exact rtol = 1e-6
+    Fl(x; s) = s .* x
+    @test Jacobian(Fl, [1.0, 2.0]; F_kwargs = Dict{Symbol, Any}(:s => 3.0)) ≈ 3.0 .* Matrix(I, 2, 2) rtol = 1e-6
+end
+
+@testset "checkpoints are written atomically" begin
+    p   = problem_mixed_spectrum()
+    mktempdir() do dir
+        file    = joinpath(dir, "checkpoint.jld2")
+        sc      = SelfCons(p.F, AndersonMixing, p.x0; Update_kwargs = Dict{Symbol, Any}(:alpha => 0.5))
+        st      = with_logger(NullLogger()) do
+            FixedPoint!(sc, file; tol = 1e-8, max_iter = 50, checkpoint_interval = 5)
+        end
+        @test isfile(file)
+        @test !isfile(file * ".part")
+        @test read_checkpoint(file)["inputs"][end] == sc.VIns[end]
+        @test st.iterations == length(sc.VOuts) - 1
+    end
+end

@@ -9,5 +9,6 @@ include("problems.jl")
     @testset "Canonical problems"   include("CanonicalProblems.jl")
     @testset "Update edge cases"    include("EdgeCases.jl")
     @testset "Checkpointing"        include("Checkpointing.jl")
+    @testset "Convergence tools"    include("Convergence.jl")
     @testset "Plots extension"      include("PlotsExtension.jl")
 end

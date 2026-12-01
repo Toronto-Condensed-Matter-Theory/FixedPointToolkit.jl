@@ -18,7 +18,7 @@ module FixedPointToolkit
 
     include("FixedPoint.jl")
     using .FPoint
-    export FixedPoint!, ContinueFixedPoint!
+    export FixedPoint!, ContinueFixedPoint!, Residuals, Jacobian
 
     include("PlotSelfCons.jl")
     using .PlotSelfCons

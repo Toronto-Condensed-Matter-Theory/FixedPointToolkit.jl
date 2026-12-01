@@ -129,6 +129,10 @@ Two safeguards:
   Stale history from a different nonlinear regime otherwise steers the extrapolation wrong, and a longer history makes it worse.
   Pass `restart = Inf` to disable.
 
+`real_split = true` (complex inputs only) fits real coefficients `γ`, i.e. Anderson on the real vector `[Re x; Im x]`.
+Use it when `F` depends on both `x` and `conj(x)`, as every mean-field map does (the Hamiltonian is Hermitian): such an `F`
+is only R-linear, so complex coefficients assume a secant model `F(x + c dx) ≈ F(x) + c J dx` that it does not obey.
+
 Returns a dictionary containing the following
 - "VInNext" : the Anderson-extrapolated next input.
 - "VOutNext" : The function `F` evaluated at VInNext, with fixed args `F_args` and kwargs `F_kwargs`.
@@ -136,20 +140,22 @@ Returns a dictionary containing the following
 - "kwargs" : the kwargs of this function itself, including the input history `X` and residual history `G` for the next iteration.
 
 """
-    function AndersonMixing(VIn::N, VOut::N, F::T ; F_args::Tuple = (), F_kwargs::Dict = Dict(), alpha::Float64 = 0.5, m::Int64 = 5, X::Vector = [], G::Vector = [], max_cond::Float64 = 1e10, restart::Float64 = 1.0, _extra...) :: Dict where {T<:Function, N<:Union{Number, Vector{<:Number}}}
+    function AndersonMixing(VIn::N, VOut::N, F::T ; F_args::Tuple = (), F_kwargs::Dict = Dict(), alpha::Float64 = 0.5, m::Int64 = 5, X::Vector = [], G::Vector = [], max_cond::Float64 = 1e10, restart::Float64 = 1.0, real_split::Bool = false, _extra...) :: Dict where {T<:Function, N<:Union{Number, Vector{<:Number}}}
 
         @assert m >= 0 "History depth `m` must be non-negative."
 
         x       =   N<:Number ? [VIn] : VIn     ##  scalars are handled as 1-vectors internally
         g       =   N<:Number ? [VOut - VIn] : VOut - VIn
+        split   =   real_split && eltype(x) <: Complex
+        re(A)   =   split ? vcat(real(A), imag(A)) : A
 
         ##  Residual grew: the history no longer describes the local behaviour of F, so start afresh.
         if !isempty(G) && norm(g) > restart * norm(G[end])
             X, G    =   empty(X), empty(G)
         end
 
-        ##  Keep the last mEff+1 (input, residual) pairs; more than length(x) differences can never be independent.
-        mEff    =   min(m, length(x))
+        ##  Keep the last mEff+1 (input, residual) pairs; more than (real) dim(x) differences can never be independent.
+        mEff    =   min(m, split ? 2 * length(x) : length(x))
         keep    =   max(0, length(X) - mEff)
         Xh      =   [X[keep+1:end]..., x]
         Gh      =   [G[keep+1:end]..., g]
@@ -158,9 +164,9 @@ Returns a dictionary containing the following
         while length(Xh) > 1
             ΔX  =   reduce(hcat, diff(Xh))
             ΔG  =   reduce(hcat, diff(Gh))
-            QR  =   qr(ΔG)
+            QR  =   qr(re(ΔG))
             if cond(UpperTriangular(QR.R), 1) < max_cond
-                γ       =   QR \ g
+                γ       =   QR \ re(g)
                 step    =   step - (ΔX + alpha * ΔG) * γ
                 break
             end
@@ -175,7 +181,7 @@ Returns a dictionary containing the following
         return Dict("VInNext"   => VInNext,
                     "VOutNext"  => VOutNext,
                     "Delta"     => max_residual(VInNext, VOutNext),
-                    "kwargs"    => Dict(:alpha => alpha, :m => m, :max_cond => max_cond, :restart => restart, :X => Xh, :G => Gh))
+                    "kwargs"    => Dict(:alpha => alpha, :m => m, :max_cond => max_cond, :restart => restart, :real_split => real_split, :X => Xh, :G => Gh))
     end
 
 

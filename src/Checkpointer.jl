@@ -12,11 +12,13 @@ save_checkpoint(fileName::String, sc::SelfCons, SelfConsParams::Dict{Symbol, Rea
 
 Save the relevant attributed of a `SelfCons` data structure in a JLD2 file `fileName` (`fileName` must end with .jld2). 
 Also saves some self-consistency parameters like maximum iteration, tolerance etc.
+The file is written under a temporary name and renamed, so a job killed mid-write never leaves a corrupt checkpoint.
 
 """
     function save_checkpoint(fileName::String, sc::SelfCons, SelfConsParams::Dict{Symbol, Real})
 
-        jldopen( fileName , "w" ) do f 
+        tmp     =   fileName * ".part"
+        jldopen( tmp , "w" ) do f 
             f["function args"]              =   sc.F_args
             f["function kwargs"]            =   sc.F_kwargs 
             f["inputs"]                     =   sc.VIns
@@ -24,6 +26,7 @@ Also saves some self-consistency parameters like maximum iteration, tolerance et
             f["Update kwargs"]              =   sc.Update_kwargs
             f["Self-consistency params"]    =   SelfConsParams
         end 
+        mv(tmp, fileName; force = true)
     end
 
 
