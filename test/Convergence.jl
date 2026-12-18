@@ -58,24 +58,24 @@ end
     end
 end
 
-##  A saddle at x1 = 0 (eigenvalue 1.4) and minima at x1 = ±1 (eigenvalue 0.2), with a 1e-12 noise floor in F:
-##  Anderson finds the saddle and sits there below the floor; the escape leaves it for a minimum.
+##  A saddle at x1 = 0 (eigenvalue 1 + c) and minima at x1 = ±1 (eigenvalue 1 - 2c): Anderson converges onto the saddle,
+##  the escape steps off it along x1 to a minimum and certifies it (lambda = rightmost eigenvalue there). c = 0.005 is a
+##  weak saddle that simple mixing (growth 1 + alpha c per iteration) would take thousands of iterations to leave.
 @testset "saddle escape" begin
-    rng     = MersenneTwister(4)
-    F(x)    = [x[1] + 0.4 * x[1] * (1 - x[1]^2), 0.5 * x[2]] .+ 1e-12 .* randn(rng, 2)
-    kw      = Dict{Symbol, Any}(:alpha => 0.3, :m => 4, :restart => 10.0)
-    run(; opts...) = with_logger(NullLogger()) do
-        sc  = SelfCons(F, AndersonMixing, [1e-9, 0.3]; Update_kwargs = copy(kw))
-        st  = FixedPoint!(sc; tol = 1e-14, max_iter = 1500, opts...)
-        sc, st
+    for c in (0.4, 0.005)
+        F(x)    = [x[1] + c * x[1] * (1 - x[1]^2), 0.5 * x[2]]
+        run(; opts...) = with_logger(NullLogger()) do
+            sc  = SelfCons(F, AndersonMixing, [1e-9, 0.3]; Update_kwargs = Dict{Symbol, Any}(:alpha => 0.3, :m => 4, :restart => 10.0))
+            sc, FixedPoint!(sc; tol = 1e-10, max_iter = 500, opts...)
+        end
+        sc0, st0    = run()
+        @test st0.converged && abs(sc0.VIns[end][1]) < 1e-6 && st0.escapes == 0 && isnan(st0.lambda)
+        sc1, st1    = run(stall_window = 100)
+        @test st1.converged && abs(abs(sc1.VIns[end][1]) - 1) < 1e-6
+        @test st1.escapes >= 1
+        @test st1.lambda ≈ max(1 - 2c, 0.5) atol = 1e-4
+        @test st1.iterations == length(sc1.VOuts) - 1
     end
-    sc0, st0    = run()
-    @test abs(sc0.VIns[end][1]) < 1e-6
-    @test st0.escapes == 0
-    sc1, st1    = run(stall_window = 100, escape_iters = 300)
-    @test abs(abs(sc1.VIns[end][1]) - 1) < 1e-6
-    @test st1.escapes >= 1
-    @test st1.iterations == 1500
 end
 
 @testset "Jacobian" begin
