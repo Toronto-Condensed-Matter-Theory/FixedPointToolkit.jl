@@ -78,6 +78,36 @@ end
     end
 end
 
+##  A ring of fixed points |(x1, x2)| = 1 (eigenvalue exactly 1 along it, radial 1 - 2b) and a weak saddle in x3
+##  (eigenvalue 1 + c at x3 = 0, minima at x3 = ±1 with 1 - 2c). With the ring's rotation as null direction the escape
+##  leaves x3 = 0, lambda is the rightmost eigenvalue off the ring's tangent, and Stability gives the same number.
+@testset "saddle escape with a symmetry direction" begin
+    b, c    = 0.3, 0.004
+    F(x)    = (s = 1 + b * (1 - x[1]^2 - x[2]^2); [s * x[1], s * x[2], x[3] + c * x[3] * (1 - x[3]^2)])
+    rot(x)  = reshape([-x[2], x[1], 0.0], 3, 1)
+    sc, st  = with_logger(NullLogger()) do
+        sc  = SelfCons(F, AndersonMixing, [0.6, 0.5, 1e-9]; Update_kwargs = Dict{Symbol, Any}(:alpha => 0.3, :m => 6, :restart => 10.0))
+        sc, FixedPoint!(sc; tol = 1e-10, max_iter = 1000, stall_window = 100, null_directions = rot)
+    end
+    x       = sc.VIns[end]
+    @test st.converged && abs(hypot(x[1], x[2]) - 1) < 1e-8 && abs(abs(x[3]) - 1) < 1e-6
+    @test st.escapes >= 1
+    @test st.lambda ≈ 1 - 2c atol = 1e-3
+    @test Stability(F, x; null_directions = rot) ≈ 1 - 2c atol = 1e-3
+    @test Stability(F, [1.0, 0.0, 0.0]; null_directions = rot) ≈ 1 + c atol = 1e-3
+    @test st.iterations == length(sc.VOuts) - 1
+end
+
+##  escape = false: a stall only clears the history; no eigenvalue is computed and the saddle is kept
+@testset "stall restart without the escape" begin
+    F(x)    = [x[1] + 0.005 * x[1] * (1 - x[1]^2), 0.5 * x[2]]
+    sc, st  = with_logger(NullLogger()) do
+        sc  = SelfCons(F, AndersonMixing, [1e-9, 0.3]; Update_kwargs = Dict{Symbol, Any}(:alpha => 0.3, :m => 4, :restart => 10.0))
+        sc, FixedPoint!(sc; tol = 1e-10, max_iter = 500, stall_window = 20, escape = false)
+    end
+    @test st.converged && abs(sc.VIns[end][1]) < 1e-6 && st.escapes == 0 && isnan(st.lambda)
+end
+
 @testset "Jacobian" begin
     p   = problem_rlinear(; N = 6)
     ##  the map is affine, so column j is F(e_j) - F(0) for Re x_j and F(i e_j) - F(0) for Im x_j, as [Re; Im]

@@ -1,6 +1,6 @@
 module FPoint
 
-    export FixedPoint!, ContinueFixedPoint!, Residuals, Jacobian
+    export FixedPoint!, ContinueFixedPoint!, Residuals, Jacobian, Stability
 
     using ..FixedPointToolkit.SelfConsistency: SelfCons
     using ..FixedPointToolkit.Updates: max_residual
@@ -10,20 +10,21 @@ module FPoint
     using KrylovKit: eigsolve
 
 
-    ##  Saddle escape of FixedPoint! (stall_window > 0). Checked at convergence and at every stall (no drop by `drop` within
-    ##  `window` iterations): the rightmost eigenvalue of the map's Jacobian at the current input. Above 1 + SADDLE_TOL the
-    ##  next input is a step along its eigenvector, of KICK0 x max(|x|, 1), x4 and sign flipped each time the solve
-    ##  returns to the same saddle, at most MAX_KICKS times; the Update then restarts with an empty history (`fresh`).
+    ##  Stall handling of FixedPoint! (stall_window > 0). A stall (no drop by `drop` within `window` iterations) clears the
+    ##  Update's history (`fresh`): history from far away steers Anderson near a fixed point. With the escape on, the
+    ##  rightmost eigenvalue of the map's Jacobian, off the caller's `null` directions, is computed at convergence and at a
+    ##  second stall in a row. Above 1 + SADDLE_TOL the next input follows its eigenvector out of the saddle (follow_mode),
+    ##  the sign flipped and the first step doubled on each return to the same saddle, at most MAX_KICKS times.
     const HISTORY_KEYS = (:X, :G, :B)       ##  Anderson X, G; Broyden B
-    const SADDLE_TOL, KICK0, MAX_KICKS = 1e-3, 1e-2, 4
+    const SADDLE_TOL, KICK0, MAX_KICKS, MAX_STEP = 1e-3, 1e-2, 4, 7
     mutable struct Stall
-        window::Int64; drop::Float64; fresh::Dict{Symbol, Any}
-        w0::Int64; r0::Float64; rmin::Float64; escapes::Int64
+        window::Int64; drop::Float64; escape::Bool; null::Any; fresh::Dict{Symbol, Any}
+        w0::Int64; r0::Float64; rmin::Float64; stalls::Int64; escapes::Int64
         saddle::Any; kicks::Int64; kick::Any; lambda::Float64
     end
-    Stall(SC::SelfCons, window, drop) = Stall(window, drop,
+    Stall(SC::SelfCons, window, drop, escape, null) = Stall(window, drop, escape, null,
         Dict{Symbol, Any}(k => v for (k, v) in SC.Update_kwargs if !(k in HISTORY_KEYS)), 0,
-        Float64(max_residual(SC.VIns[end], SC.VOuts[end])), Inf, 0, nothing, 0, nothing, NaN)
+        Float64(max_residual(SC.VIns[end], SC.VOuts[end])), Inf, 0, 0, nothing, 0, nothing, NaN)
 
     ##  x as the real vector [Re x; Im x] (a map that depends on conj(x) is only R-linear), and back in the shape of x
     realvec(x) = eltype(x) <: Complex ? vcat(real(vec([x;])), imag(vec([x;]))) : Float64.(vec([x;]))
@@ -33,19 +34,53 @@ module FPoint
         return x isa Number ? v[1] : v
     end
 
-    ##  Rightmost eigenvalue and real unit eigenvector (as x) of the Jacobian of F at x, F(x) = fx given: Arnoldi on
-    ##  forward-difference products, from a fixed random vector so that modes of every symmetry are reached.
-    function rightmost_mode(SC::SelfCons, x, fx; h = 1e-6)
+    ##  Orthonormal real basis of the span of the columns of null(x) (each in the shape of x); directions below SADDLE_TOL
+    ##  of the largest are dropped
+    function null_basis(null, x)
+        n   =   length(realvec(x))
+        null === nothing && return zeros(n, 0)
+        N   =   null(x)
+        size(N, 2) == 0 && return zeros(n, 0)
+        F   =   svd(reduce(hcat, [realvec(c) for c in eachcol(N)]))
+        return F.U[:, F.S .> SADDLE_TOL * F.S[1]]
+    end
+
+    ##  Rightmost eigenvalue and real unit eigenvector (as x, max-norm 1) of the Jacobian of x -> F(x, F_args...; F_kwargs...)
+    ##  at x, F(x) = fx given, on the complement of the orthonormal columns of Y (exact eigenvalue-1 directions: the
+    ##  Jacobian is block-triangular there, so the rest of its spectrum is kept). Arnoldi on forward-difference products
+    ##  from a fixed random vector, so that modes of every symmetry are reached.
+    function rightmost_mode(F, F_args, F_kwargs, x, fx, Y; h = 1e-6)
         r0, f0  =   realvec(x), realvec(fx)
-        Jv(d)   =   (realvec(SC.F(fromreal(r0 .+ h .* d, x), SC.F_args... ; SC.F_kwargs...)) .- f0) ./ h
-        vals, vecs, info    =   eigsolve(Jv, randn(Xoshiro(1), length(r0)), 1, :LR; krylovdim = min(30, length(r0)), tol = 1e-4, maxiter = 10)
+        off(d)  =   d .- Y * (Y' * d)
+        Jv(d)   =   off((realvec(F(fromreal(r0 .+ h .* off(d), x), F_args... ; F_kwargs...)) .- f0) ./ h)
+        vals, vecs, info    =   eigsolve(Jv, off(randn(Xoshiro(1), length(r0))), 1, :LR; krylovdim = min(30, length(r0) - size(Y, 2)),
+                                         tol = SADDLE_TOL / 4, maxiter = 10)
         info.converged >= 1 || @warn "Jacobian eigensolve not converged (residual $(info.normres[1])): the stability check is approximate."
         u   =   real.(vecs[1])
         return real(vals[1]), fromreal(u ./ norm(u, Inf), x)
     end
 
-    ##  After each iteration: the stall bookkeeping, and at convergence or a stall the stability check. Sets s.kick to
-    ##  the next input when the current one sits at a saddle; a stall without one only restarts the Update's history.
+    ##  Out of the saddle x (F(x) = fx) along its unstable mode u: steps KICK0 scale 2^k, k = k0, ..., MAX_STEP, until the
+    ##  residual along u stops growing (past the inflection, where the slope of the map along u falls below 1). Anderson
+    ##  restarted short of it solves its way back onto the saddle; beyond it, towards the next minimum. Returns that
+    ##  (input, output).
+    function follow_mode(SC::SelfCons, x, fx, u, scale, k0)
+        ur      =   realvec(u)
+        along(y, fy)    =   dot(ur, realvec(fy) .- realvec(y))
+        y, fy   =   x, fx
+        p       =   along(x, fx)
+        for k in min(k0, MAX_STEP):MAX_STEP
+            y   =   x .+ (KICK0 * scale * 2.0^k) .* u
+            fy  =   SC.F(y, SC.F_args... ; SC.F_kwargs...)
+            q   =   along(y, fy)
+            q <= p && break
+            p   =   q
+        end
+        return y, fy
+    end
+
+    ##  After each iteration: the stall bookkeeping, and with the escape the stability check. Sets s.kick to the next
+    ##  (input, output) when the current input sits at a saddle.
     function stall!(s::Stall, SC::SelfCons, iter::Int64, Delta::Real, tol::Real)
         s.window > 0 || return
         s.rmin  =   min(s.rmin, Delta)
@@ -55,30 +90,37 @@ module FPoint
             full && ((s.w0, s.r0, s.rmin) = (iter, Delta, Inf))
             return
         end
-        x       =   SC.VIns[end]
-        s.lambda, u =   rightmost_mode(SC, x, SC.VOuts[end])
         s.w0, s.r0, s.rmin  =   iter, Delta, Inf
+        s.stalls    =   stalled ? s.stalls + 1 : 0
+        clear!()    =   (SC.Update_kwargs = copy(s.fresh))
+        if !s.escape || s.stalls == 1
+            stalled && clear!()
+            stalled && @info "Stalled near residual $(Delta) for $(s.window) iterations: Update history cleared."
+            return
+        end
+        s.stalls    =   0
+        x, fx       =   SC.VIns[end], SC.VOuts[end]
+        s.lambda, u =   rightmost_mode(SC.F, SC.F_args, SC.F_kwargs, x, fx, null_basis(s.null, x))
         if s.lambda > 1 + SADDLE_TOL
             scale   =   max(norm(x, Inf), 1.0)
             same    =   s.saddle !== nothing && norm(x .- s.saddle, Inf) < KICK0 * scale
             s.kicks =   same ? s.kicks + 1 : 0
             same || (s.saddle = x)
-            s.kicks < MAX_KICKS || return
-            s.kick      =   x .+ (KICK0 * (-4)^s.kicks * scale) .* u
-            s.escapes   +=  1
-            @info "Saddle (Jacobian eigenvalue $(s.lambda)) at residual $(Delta): stepping along its mode."
-        elseif stalled
-            SC.Update_kwargs    =   copy(s.fresh)
-            @info "Stalled near residual $(Delta) for $(s.window) iterations at a stable point (eigenvalue $(s.lambda)): Update history cleared."
+            if s.kicks < MAX_KICKS
+                s.kick      =   follow_mode(SC, x, fx, (-1)^s.kicks .* u, scale, s.kicks)
+                s.escapes   +=  1
+                @info "Saddle (Jacobian eigenvalue $(s.lambda)) at residual $(Delta): following its mode out."
+                return
+            end
         end
+        stalled && clear!()
     end
 
     ##  One iteration of FixedPoint!: the Update's step, or the step off a saddle with a fresh Update history
     function step!(SC::SelfCons, s::Stall, SelfConsParams)
         if s.kick !== nothing
-            x, s.kick   =   s.kick, nothing
+            (x, y), s.kick  =   s.kick, nothing
             SC.Update_kwargs    =   copy(s.fresh)
-            y       =   SC.F(x, SC.F_args... ; SC.F_kwargs...)
             updates =   Dict{String, Any}("VInNext" => x, "VOutNext" => y, "Delta" => max_residual(x, y))
         else
             updates =   SC.Update(SC.VIns[end], SC.VOuts[end], SC.F ; F_args = SC.F_args, F_kwargs = SC.F_kwargs, SC.Update_kwargs..., SelfConsParams...)
@@ -94,7 +136,7 @@ module FPoint
 
 @doc """
 ```julia
-FixedPoint!(SC::SelfCons; tol::Float64=1e-6, max_iter::Int64=100, stall_window::Int64=0, stall_drop::Float64=10.0) --> NamedTuple
+FixedPoint!(SC::SelfCons; tol::Float64=1e-6, max_iter::Int64=100, stall_window::Int64=0, stall_drop::Float64=10.0, escape::Bool=true, null_directions=nothing) --> NamedTuple
 FixedPoint!(SC::SelfCons, fileName::String; tol::Float64=1e-6, max_iter::Int64=100, checkpoint_interval::Int64 = 10, <same stall options>) --> NamedTuple
 ```
 
@@ -102,20 +144,30 @@ Runs a fixed point iteration on the `SelfCons` SC with a convergence tolerance o
 Optionally can also pass a `fileName` to checkpoint and save the results in. Can pass a kwarg `checkpoint_interval` to set the checkpoint frequency.
 Returns `(converged, iterations, residual, escapes, lambda)` of this call.
 
-**Saddle escape** (`stall_window > 0`; off by default). Accelerated updates (Anderson, Broyden) solve `F(x) = x` and converge
-to unstable fixed points as readily as to stable ones, or hold the iteration near one without converging. With the escape on,
-the rightmost eigenvalue `λ` of the Jacobian of `F` is computed (Arnoldi on forward differences, a few dozen evaluations of `F`)
-at convergence and whenever `stall_window` iterations pass without a drop of the residual by `stall_drop`. If `Re λ > 1.001`,
-the next input steps along its eigenvector (1e-2 max(|x|, 1), four times larger with the sign flipped on each return to the
-same saddle, at most 4 steps) and `SC.Update` restarts with an empty history (the keys `:X`, `:G`, `:B` dropped from
-`SC.Update_kwargs`). A stall at a stable point only restarts the history. `lambda` is the last eigenvalue found (NaN if none
-was computed): at a converged result, `lambda <= 1.001` certifies a stable fixed point. Steps count towards `max_iter`.
+**Stalls** (`stall_window > 0`; off by default). When `stall_window` iterations pass without a drop of the residual by
+`stall_drop`, `SC.Update` restarts with an empty history (the keys `:X`, `:G`, `:B` dropped from `SC.Update_kwargs`):
+a history gathered far from the fixed point steers Anderson and Broyden wrong near it.
+
+**Saddle escape** (`stall_window > 0` and `escape = true`). Accelerated updates (Anderson, Broyden) solve `F(x) = x` and
+converge to unstable fixed points as readily as to stable ones. With the escape on, the rightmost eigenvalue `λ` of the
+Jacobian of `F` is computed (Arnoldi on forward differences, a few dozen evaluations of `F`) at convergence and at a second
+stall in a row. If `Re λ > 1.001`, the next input follows its eigenvector out of the saddle, in steps of 1e-2 max(|x|, 1) 2^k,
+k = 0, ..., 7, until the residual along it stops growing (the sign flipped and the first step doubled on each return
+to the same saddle, at most 4 times), and `SC.Update` restarts with an empty history. `lambda` is the last eigenvalue found
+(NaN if none was computed): at a converged result, `lambda <= 1.001` certifies a stable fixed point. Steps count towards
+`max_iter`. With `escape = false` stalls only restart the history and no eigenvalue is computed.
+
+`null_directions(x)` (optional) returns a matrix whose columns, in the shape of `x`, span directions of eigenvalue exactly 1
+at every fixed point, such as the infinitesimal rotations of `x` by a continuous symmetry of `F` (Goldstone modes). The
+eigenvalue is then computed off them: a cluster at 1 otherwise slows the Arnoldi and can hide a weak saddle, and `lambda` of
+a stable result is its rightmost eigenvalue that is not a symmetry rotation.
 
 """
-    function FixedPoint!(SC::SelfCons; tol::Float64=1e-6, max_iter::Int64=100, stall_window::Int64=0, stall_drop::Float64=10.0)
+    function FixedPoint!(SC::SelfCons; tol::Float64=1e-6, max_iter::Int64=100, stall_window::Int64=0, stall_drop::Float64=10.0,
+                         escape::Bool=true, null_directions=nothing)
 
         SelfConsParams  =   Dict(:iter => 0, :max_iter => max_iter)
-        stall           =   Stall(SC, stall_window, stall_drop)
+        stall           =   Stall(SC, stall_window, stall_drop, escape, null_directions)
         Delta           =   stall.r0
 
         @info "Beginning Iterations..."
@@ -136,10 +188,10 @@ was computed): at a converged result, `lambda <= 1.001` certifies a stable fixed
     end
 
     function FixedPoint!(SC::SelfCons, fileName::String; tol::Float64=1e-6, max_iter::Int64=100, checkpoint_interval::Int64 = 10,
-                         stall_window::Int64=0, stall_drop::Float64=10.0, _extra...)
+                         stall_window::Int64=0, stall_drop::Float64=10.0, escape::Bool=true, null_directions=nothing, _extra...)
 
         SelfConsParams  =   Dict(:iter => 0, :max_iter => max_iter, :tol => tol, :checkpoint_interval => checkpoint_interval)
-        stall           =   Stall(SC, stall_window, stall_drop)
+        stall           =   Stall(SC, stall_window, stall_drop, escape, null_directions)
         Delta           =   stall.r0
 
         @info "Beginning Iterations..."
@@ -201,6 +253,21 @@ with step `alpha` scales each mode by `1 - alpha (1 - λ)`, and eigenvalues at 1
             J[:, j] =   (realvec(F(fromreal(r, x), F_args... ; F_kwargs...)) .- f0) ./ h
         end
         return J
+    end
+
+
+@doc """
+```julia
+Stability(F::Function, x::AbstractVector; F_args::Tuple = (), F_kwargs::Dict = Dict(), null_directions = nothing) --> Float64
+```
+
+The rightmost eigenvalue of the Jacobian of `x -> F(x, F_args...; F_kwargs...)` at a fixed point `x`, off the directions
+`null_directions(x)` (as in [`FixedPoint!`](@ref)): the check the saddle escape runs, without the escape. Above 1.001, `x`
+is a saddle.
+
+"""
+    function Stability(F::Function, x::AbstractVector; F_args::Tuple = (), F_kwargs::Dict = Dict(), null_directions = nothing) :: Float64
+        return rightmost_mode(F, F_args, F_kwargs, x, F(x, F_args... ; F_kwargs...), null_basis(null_directions, x))[1]
     end
 
 
