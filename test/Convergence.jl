@@ -98,6 +98,24 @@ end
     @test st.iterations == length(sc.VOuts) - 1
 end
 
+##  Many saddles: the stationary points of E = Σ cos(π x_i) + 0.4 Σ cos(π (x_i + x_i+1)) on a ring of 12, as fixed points of
+##  x - 0.05 ∇E, next to a stable block. From these two starts Anderson, restarted after each kick, went from saddle to
+##  saddle (17 escapes, no convergence in 2000 iterations) before the simple-mixing descent; with it both end in a minimum.
+@testset "saddle escape through many saddles" begin
+    n, a, h = 12, 0.4, 0.05
+    gradE(x) = [-π * sin(π * x[i]) - a * π * (sin(π * (x[i] + x[mod1(i + 1, n)])) + sin(π * (x[mod1(i - 1, n)] + x[i]))) for i in 1:n]
+    F(x)    = [x[1:n] .- h .* gradE(x[1:n]); 0.2 .* x[n+1:end]]
+    for s in (8, 16)
+        sc  = SelfCons(F, AndersonMixing, [0.6 .* randn(Xoshiro(s), n); randn(Xoshiro(100 + s), 4)];
+                       Update_kwargs = Dict{Symbol, Any}(:alpha => 0.3, :m => 20, :restart => 10.0))
+        st  = with_logger(NullLogger()) do
+            FixedPoint!(sc; tol = 1e-8, max_iter = 2000, stall_window = 50)
+        end
+        @test st.converged && st.lambda <= 1.001 && st.escapes >= 1
+        @test maximum(real, eigvals(Jacobian(F, sc.VIns[end]))) < 1     ##  a minimum of E
+    end
+end
+
 ##  escape = false: a stall only clears the history; no eigenvalue is computed and the saddle is kept
 @testset "stall restart without the escape" begin
     F(x)    = [x[1] + 0.005 * x[1] * (1 - x[1]^2), 0.5 * x[2]]

@@ -14,17 +14,22 @@ module FPoint
     ##  Update's history (`fresh`): history from far away steers Anderson near a fixed point. With the escape on, the
     ##  rightmost eigenvalue of the map's Jacobian, off the caller's `null` directions, is computed at convergence and at a
     ##  second stall in a row. Above 1 + SADDLE_TOL the next input follows its eigenvector out of the saddle (follow_mode),
-    ##  the sign flipped and the first step doubled on each return to the same saddle, at most MAX_KICKS times.
+    ##  the sign flipped and the first step doubled on each return to the same saddle, at most MAX_KICKS times. Simple
+    ##  mixing then takes over (the descent): it grows every unstable mode by 1 + alpha (λ - 1) per step and so moves away
+    ##  from saddles, where Anderson and Broyden, restarted next to one, converge back onto it. The descent ends when the
+    ##  residual has changed by the factor `drop` (growth: a mode below 1 - 2 / alpha, which simple mixing cannot take)
+    ##  or after `window` steps.
     const HISTORY_KEYS = (:X, :G, :B)       ##  Anderson X, G; Broyden B
     const SADDLE_TOL, KICK0, MAX_KICKS, MAX_STEP = 1e-3, 1e-2, 4, 7
     mutable struct Stall
         window::Int64; drop::Float64; escape::Bool; null::Any; fresh::Dict{Symbol, Any}
         w0::Int64; r0::Float64; rmin::Float64; stalls::Int64; escapes::Int64
-        saddle::Any; kicks::Int64; kick::Any; lambda::Float64
+        saddle::Any; kicks::Int64; kick::Any; lambda::Float64; alpha::Float64; descent::Int64; rd::Float64
     end
     Stall(SC::SelfCons, window, drop, escape, null) = Stall(window, drop, escape, null,
         Dict{Symbol, Any}(k => v for (k, v) in SC.Update_kwargs if !(k in HISTORY_KEYS)), 0,
-        Float64(max_residual(SC.VIns[end], SC.VOuts[end])), Inf, 0, 0, nothing, 0, nothing, NaN)
+        Float64(max_residual(SC.VIns[end], SC.VOuts[end])), Inf, 0, 0, nothing, 0, nothing, NaN,
+        Float64(get(SC.Update_kwargs, :alpha, 0.5)), 0, Inf)
 
     ##  x as the real vector [Re x; Im x] (a map that depends on conj(x) is only R-linear), and back in the shape of x
     realvec(x) = eltype(x) <: Complex ? vcat(real(vec([x;])), imag(vec([x;]))) : Float64.(vec([x;]))
@@ -83,6 +88,12 @@ module FPoint
     ##  (input, output) when the current input sits at a saddle.
     function stall!(s::Stall, SC::SelfCons, iter::Int64, Delta::Real, tol::Real)
         s.window > 0 || return
+        if s.descent > 0                    ##  the stall window starts when the Update resumes
+            s.descent   =   (Delta < s.rd / s.drop || Delta > s.rd * s.drop) ? 0 : s.descent - 1
+            s.w0, s.r0, s.rmin  =   iter, Delta, Inf
+            Delta < tol || return
+            s.descent   =   0
+        end
         s.rmin  =   min(s.rmin, Delta)
         full    =   iter - s.w0 >= s.window
         stalled =   full && s.rmin > s.r0 / s.drop
@@ -116,11 +127,17 @@ module FPoint
         stalled && clear!()
     end
 
-    ##  One iteration of FixedPoint!: the Update's step, or the step off a saddle with a fresh Update history
+    ##  One iteration of FixedPoint!: the Update's step, the step off a saddle (the Update's history cleared), or a
+    ##  simple-mixing step of the descent that follows it
     function step!(SC::SelfCons, s::Stall, SelfConsParams)
         if s.kick !== nothing
             (x, y), s.kick  =   s.kick, nothing
             SC.Update_kwargs    =   copy(s.fresh)
+            updates =   Dict{String, Any}("VInNext" => x, "VOutNext" => y, "Delta" => max_residual(x, y))
+            s.descent, s.rd     =   s.window, updates["Delta"]
+        elseif s.descent > 0
+            x       =   SC.VIns[end] .+ s.alpha .* (SC.VOuts[end] .- SC.VIns[end])
+            y       =   SC.F(x, SC.F_args... ; SC.F_kwargs...)
             updates =   Dict{String, Any}("VInNext" => x, "VOutNext" => y, "Delta" => max_residual(x, y))
         else
             updates =   SC.Update(SC.VIns[end], SC.VOuts[end], SC.F ; F_args = SC.F_args, F_kwargs = SC.F_kwargs, SC.Update_kwargs..., SelfConsParams...)
@@ -153,7 +170,9 @@ converge to unstable fixed points as readily as to stable ones. With the escape 
 Jacobian of `F` is computed (Arnoldi on forward differences, a few dozen evaluations of `F`) at convergence and at a second
 stall in a row. If `Re λ > 1.001`, the next input follows its eigenvector out of the saddle, in steps of 1e-2 max(|x|, 1) 2^k,
 k = 0, ..., 7, until the residual along it stops growing (the sign flipped and the first step doubled on each return
-to the same saddle, at most 4 times), and `SC.Update` restarts with an empty history. `lambda` is the last eigenvalue found
+to the same saddle, at most 4 times). Simple mixing with the Update's `alpha` (default 0.5) follows until the residual has
+changed by the factor `stall_drop` either way, or for `stall_window` steps: it moves away from saddles, which an accelerated
+update restarted next to one converges back onto. `SC.Update` then restarts with an empty history. `lambda` is the last eigenvalue found
 (NaN if none was computed): at a converged result, `lambda <= 1.001` certifies a stable fixed point. Steps count towards
 `max_iter`. With `escape = false` stalls only restart the history and no eigenvalue is computed.
 
