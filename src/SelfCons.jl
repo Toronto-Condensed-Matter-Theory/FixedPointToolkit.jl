@@ -17,6 +17,7 @@ module SelfConsistency
 - `VOuts           ::  Vector{S}`: the history of all the outputs used throughout the fixed point iteration.
 - `Update          ::  R`: the update method being used during the fixed point iteration. eg. [`SimpleMixing`](@ref).
 - `Update_kwargs   ::  Dict{Symbol, Any}`: some keyword arguments held fixed for the `Update` function.
+- `Status          ::  Union{Nothing, NamedTuple}`: what the last [`FixedPoint!`](@ref) on it returned; `nothing` before.
 
 Initialize this structure using 
 ```julia
@@ -32,10 +33,11 @@ SelfCons(F::T, Update::R, Initial::S ; F_args::Tuple = (), F_kwargs::Dict = Dict
         VOuts           ::  Vector{S}
         Update          ::  R
         Update_kwargs   ::  Dict{Symbol, Any}
+        Status          ::  Union{Nothing, NamedTuple}
 
-        SelfCons(F::T, Update::R, Initial::S ; F_args::Tuple = (), F_kwargs::Dict = Dict{Symbol, Any}(), Update_kwargs::Dict = Dict{Symbol, Any}()) where {T<:Function, R<:Function, S<:Union{Number, Vector{<:Number}}} = new{T, R, S}(F, F_args, F_kwargs, Initial, [Initial], [F(Initial, F_args... ; F_kwargs...)], Update, Update_kwargs)
+        SelfCons(F::T, Update::R, Initial::S ; F_args::Tuple = (), F_kwargs::Dict = Dict{Symbol, Any}(), Update_kwargs::Dict = Dict{Symbol, Any}()) where {T<:Function, R<:Function, S<:Union{Number, Vector{<:Number}}} = new{T, R, S}(F, F_args, F_kwargs, Initial, [Initial], [F(Initial, F_args... ; F_kwargs...)], Update, Update_kwargs, nothing)
 
-        SelfCons(F::T, F_args::Tuple, F_kwargs::Dict, Initial::S, VIns::Vector{S}, VOuts::Vector{S}, Update::R, Update_kwargs::Dict) where {T<:Function, R<:Function, S<:Union{Number, Vector{<:Number}}} = new{T, R, S}(F, F_args, F_kwargs, Initial, VIns, VOuts, Update, Update_kwargs)
+        SelfCons(F::T, F_args::Tuple, F_kwargs::Dict, Initial::S, VIns::Vector{S}, VOuts::Vector{S}, Update::R, Update_kwargs::Dict) where {T<:Function, R<:Function, S<:Union{Number, Vector{<:Number}}} = new{T, R, S}(F, F_args, F_kwargs, Initial, VIns, VOuts, Update, Update_kwargs, nothing)
 
     end
 

@@ -54,6 +54,7 @@ end
         @test sc2.VIns[end] == sc.VIns[end]
         @test st.iterations == length(sc2.VOuts) - 1
         @test st.residual == Residuals(sc2)[end]
+        @test sc2.Status === st
         @test length(Residuals(sc2)) == length(sc2.VOuts)
     end
 end

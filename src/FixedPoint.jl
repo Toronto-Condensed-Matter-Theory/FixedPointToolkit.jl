@@ -159,7 +159,7 @@ FixedPoint!(SC::SelfCons, fileName::String; tol::Float64=1e-6, max_iter::Int64=1
 
 Runs a fixed point iteration on the `SelfCons` SC with a convergence tolerance of `tol` per input, and a maximum iteration cutoff of `max_iter`.
 Optionally can also pass a `fileName` to checkpoint and save the results in. Can pass a kwarg `checkpoint_interval` to set the checkpoint frequency.
-Returns `(converged, iterations, residual, escapes, lambda)` of this call.
+Returns `(converged, iterations, residual, escapes, lambda)` of this call, kept as `SC.Status`.
 
 **Stalls** (`stall_window > 0`; off by default). When `stall_window` iterations pass without a drop of the residual by
 `stall_drop`, `SC.Update` restarts with an empty history (the keys `:X`, `:G`, `:B` dropped from `SC.Update_kwargs`):
@@ -203,7 +203,7 @@ a stable result is its rightmost eigenvalue that is not a symmetry rotation.
 
         end
 
-        return (converged = Delta < tol, iterations = SelfConsParams[:iter], residual = Float64(Delta), escapes = stall.escapes, lambda = stall.lambda)
+        return SC.Status = (converged = Delta < tol, iterations = SelfConsParams[:iter], residual = Float64(Delta), escapes = stall.escapes, lambda = stall.lambda)
     end
 
     function FixedPoint!(SC::SelfCons, fileName::String; tol::Float64=1e-6, max_iter::Int64=100, checkpoint_interval::Int64 = 10,
@@ -236,7 +236,7 @@ a stable result is its rightmost eigenvalue that is not a symmetry rotation.
 
         end
 
-        return (converged = Delta < tol, iterations = SelfConsParams[:iter], residual = Float64(Delta), escapes = stall.escapes, lambda = stall.lambda)
+        return SC.Status = (converged = Delta < tol, iterations = SelfConsParams[:iter], residual = Float64(Delta), escapes = stall.escapes, lambda = stall.lambda)
     end
 
 
